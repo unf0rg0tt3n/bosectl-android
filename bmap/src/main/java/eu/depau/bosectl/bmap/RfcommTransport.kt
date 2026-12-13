@@ -11,6 +11,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -35,6 +36,13 @@ private const val FIRST_RESPONSE_TIMEOUT_MS = 3000L
 private const val DRAIN_SILENCE_MS = 500L
 private const val CONNECT_ROUNDS = 3
 private const val CONNECT_RETRY_DELAY_MS = 1200L
+private const val CONNECT_TIMEOUT_MS = 15_000L
+private const val WRITE_TIMEOUT_MS = 5_000L
+
+private fun debugLog(message: () -> String) {
+    // Frames can carry device names and addresses: opt in via setprop log.tag.
+    if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, message())
+}
 
 /**
  * BMAP over Bluetooth RFCOMM. A single reader coroutine splits the stream into
@@ -68,23 +76,42 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
                 repeat(CONNECT_ROUNDS) { round ->
                     if (round > 0) delay(CONNECT_RETRY_DELAY_MS)
                     for ((label, factory) in attempts) {
+                        var socket: BluetoothSocket? = null
                         try {
-                            val socket = factory().apply { connect() }
-                            Log.i(TAG, "Connected to ${device.address} via $label")
-                            return@withContext RfcommTransport(socket)
+                            val created = factory()
+                            socket = created
+                            // connect() ignores interrupts; closing the socket is the
+                            // only way to abort it, so enforce the deadline that way.
+                            runInterruptible {
+                                runBlockingWithCloseDeadline(
+                                    CONNECT_TIMEOUT_MS,
+                                    close = { created.close() },
+                                ) { created.connect() }
+                            }
+                            Log.i(TAG, "Connected to ${redactMac(device.address)} via $label")
+                            return@withContext RfcommTransport(created)
+                        } catch (e: CancellationException) {
+                            runCatching { socket?.close() }
+                            throw e
                         } catch (e: Exception) {
-                            Log.w(TAG, "Connect attempt failed ($label, round $round): $e")
+                            // A failed attempt must not leak its socket/RFCOMM slot.
+                            runCatching { socket?.close() }
+                            Log.w(TAG, "Connect attempt failed ($label, round $round): " +
+                                e.javaClass.simpleName)
                             lastError = e
                         }
                     }
                 }
-                throw BmapConnectionException("Failed to connect to ${device.address}", lastError)
+                throw BmapConnectionException(
+                    "Failed to connect to ${redactMac(device.address)}", lastError
+                )
             }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requestMutex = Mutex()
-    private val inbox = Channel<BmapPacket>(Channel.UNLIMITED)
+    // Bounded: a device flooding frames drops the oldest instead of exhausting memory.
+    private val inbox = Channel<BmapPacket>(INBOX_CAPACITY, BufferOverflow.DROP_OLDEST)
     @Volatile
     private var requestPending = false
 
@@ -106,13 +133,13 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
                 while (true) {
                     val packet = parsePacket(pending) ?: break
                     pending = pending.copyOfRange(4 + packet.payload.size, pending.size)
-                    Log.d(TAG, "RX $packet")
+                    debugLog { "RX $packet" }
                     if (requestPending) inbox.trySend(packet)
                     else _unsolicited.emit(packet)
                 }
             }
         } catch (e: IOException) {
-            Log.d(TAG, "Reader terminated: ${e.message}")
+            debugLog { "Reader terminated: ${e.message}" }
         } finally {
             isConnected = false
             inbox.close()
@@ -120,12 +147,18 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
     }
 
     private suspend fun send(packet: ByteArray) {
-        Log.d(TAG, "TX ${packet.joinToString("") { "%02x".format(it) }}")
+        debugLog { "TX ${packet.joinToString("") { "%02x".format(it) }}" }
         try {
             runInterruptible(Dispatchers.IO) {
-                socket.outputStream.write(packet)
-                socket.outputStream.flush()
+                // A stalled write would otherwise hold the request mutex forever.
+                runBlockingWithCloseDeadline(WRITE_TIMEOUT_MS, close = { close() }) {
+                    socket.outputStream.write(packet)
+                    socket.outputStream.flush()
+                }
             }
+        } catch (e: BmapTimeoutException) {
+            isConnected = false
+            throw e
         } catch (e: IOException) {
             isConnected = false
             throw BmapConnectionException("Send failed", e)
@@ -155,7 +188,7 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
             val remaining = (deadline - System.nanoTime()) / 1_000_000
             val packet = receiveOne(remaining.coerceAtLeast(1))
             if (answersRequest(sent, packet)) return packet
-            Log.d(TAG, "Push during request: $packet")
+            debugLog { "Push during request: $packet" }
             _unsolicited.emit(packet)
         }
     }
@@ -180,18 +213,31 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
             try {
                 drainInbox()
                 send(packet)
-                val packets = mutableListOf(receiveOne(FIRST_RESPONSE_TIMEOUT_MS))
-                while (true) {
-                    val next = withTimeoutOrNull(DRAIN_SILENCE_MS) {
-                        runCatching { inbox.receive() }.getOrNull()
-                    } ?: break
-                    packets.add(next)
-                }
-                packets
+                var calls = 0
+                drainResponses(
+                    firstTimeoutMs = FIRST_RESPONSE_TIMEOUT_MS,
+                    silenceMs = DRAIN_SILENCE_MS,
+                    totalMs = MAX_DRAIN_TOTAL_MS,
+                    maxPackets = MAX_DRAIN_PACKETS,
+                    receive = { timeout -> receiveForDrain(timeout, first = calls++ == 0) },
+                )
             } finally {
                 requestPending = false
             }
         }
+
+    /**
+     * Null on silence. A closed link fails the request only before the first
+     * reply; afterwards it simply ends the drain, as before.
+     */
+    private suspend fun receiveForDrain(timeoutMs: Long, first: Boolean): BmapPacket? {
+        val result = withTimeoutOrNull(timeoutMs) { inbox.receiveCatching() } ?: return null
+        if (result.isClosed) {
+            if (first) throw BmapConnectionException("Connection closed while waiting for response")
+            return null
+        }
+        return result.getOrNull()
+    }
 
     private fun drainInbox() {
         while (inbox.tryReceive().isSuccess) Unit

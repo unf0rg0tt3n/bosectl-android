@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.util.Log
 import eu.depau.bosectl.bmap.BmapTransport
+import eu.depau.bosectl.bmap.redactMac
 import androidx.datastore.preferences.core.edit
 import androidx.glance.appwidget.updateAll
 import eu.depau.bosectl.bmap.AudioSettings
@@ -163,11 +164,15 @@ object DeviceRepository {
         context.dataStore.data.first()[Prefs.DEVICE_MAC]
 
     suspend fun setDevice(mac: String) {
+        PresenceScanner.stop(context)
         context.dataStore.edit { it[Prefs.DEVICE_MAC] = mac }
         disconnect()
+        startPresenceScanIfEnabled()
     }
 
     suspend fun clearDevice() {
+        // Stop first: a sighting must not reconnect the device being forgotten.
+        PresenceScanner.stop(context)
         disconnect()
         context.dataStore.edit { it.clear() }
         _state.value = BoseState()
@@ -196,7 +201,7 @@ object DeviceRepository {
         for (link in order) {
             try {
                 val transport = openTransport(link, context, device)
-                Log.i(TAG, "Connected to ${device.address} over $link")
+                Log.i(TAG, "Connected to ${redactMac(device.address)} over $link")
                 return transport to link
             } catch (e: Exception) {
                 Log.w(TAG, "$link transport failed: ${e.message}")
@@ -699,7 +704,8 @@ object DeviceRepository {
 
     /** Device-pushed STATUS frames (e.g. mode switched via earbud gestures). */
     private suspend fun onUnsolicited(packet: eu.depau.bosectl.bmap.BmapPacket) {
-        Log.d(TAG, "PUSH $packet")
+        // Raw frames can contain device names/addresses: opt-in via setprop log.tag.
+        if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "PUSH $packet")
         if (packet.op != Op.STATUS) return
         val s = _state.value
         when {

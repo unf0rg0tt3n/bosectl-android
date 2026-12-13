@@ -13,13 +13,25 @@ import kotlinx.coroutines.runBlocking
 /**
  * Debug-only protocol probe. Not compiled into release builds.
  *   adb shell am broadcast -a eu.depau.bosectl.PROBE -p eu.depau.bosectl
+ *
+ * The manifest requires android.permission.DUMP, which adb shell holds but
+ * ordinary apps cannot obtain, so other apps cannot trigger device writes.
  */
 class ProbeReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        DeviceRepository.init(context)
+        if (!gate.tryAcquire()) {
+            Log.w(TAG, "probe already running; ignoring request")
+            return
+        }
+        val pending = try {
+            DeviceRepository.init(context)
+            goAsync()
+        } catch (e: Exception) {
+            gate.release()
+            throw e
+        }
         val mode = intent.getStringExtra("mode")
         val label = intent.getStringExtra("label") ?: "run"
-        val pending = goAsync()
         Thread {
             try {
                 runBlocking {
@@ -44,6 +56,7 @@ class ProbeReceiver : BroadcastReceiver() {
             } catch (e: Exception) {
                 Log.e(TAG, "probe failed", e)
             } finally {
+                gate.release()
                 pending.finish()
             }
         }.start()
@@ -334,5 +347,6 @@ class ProbeReceiver : BroadcastReceiver() {
 
     private companion object {
         const val TAG = "BmapProbe"
+        val gate = ProbeGate()
     }
 }
