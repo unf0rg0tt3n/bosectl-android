@@ -86,7 +86,30 @@ Worth noting where this app sits in that picture: BMAP itself accepts
 unauthenticated writes over RFCOMM from any paired device, which is exactly what
 makes Bose Control possible.
 
+## Download an APK from GitHub Actions
+
+Open this fork's **Actions → Android APK**, select a successful run and download
+its `bosectl-standard-debug-<run number>` artifact (GitHub login required).
+Extract the ZIP and open `bosectl-standard-debug.apk` on Android 12 or newer;
+allow installation from your browser/file manager when prompted.
+Artifacts expire after 30 days. A `SHA256SUMS.txt` file is included.
+
+The workflow runs automatically for main-branch pushes and pull requests.
+After merging the workflow, you can also use **Run workflow** to build manually.
+It runs unit tests and Android lint and builds only the standard app, without
+protocol probes. CI disables the test-only flag so the APK can be installed
+normally, without ADB.
+
+This is a debug-signed test build, not a production release. The runner generates
+a temporary debug signing key: a later build may require uninstalling the old
+one first, which removes app preferences. It cannot update an official/upstream
+APK signed with a different key. Bluetooth hardware operation still needs to be
+tested with supported Bose headphones; a successful build alone does not prove it.
+
 ## Building
+
+Use JDK 17 and Android SDK platform 36. The checked-in Gradle wrapper downloads
+the pinned Gradle distribution and checks its SHA-256 checksum.
 
 ```bash
 ./gradlew installStandardDebug

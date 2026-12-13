@@ -1,0 +1,62 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main, ci/android-apk]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+      - name: Set up Gradle and validate wrapper
+        uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d # v4
+      - name: Test, lint and build standard APK
+        run: >-
+          ./gradlew --no-daemon
+          :bmap:testDebugUnitTest :app:testStandardDebugUnitTest
+          :app:lintStandardDebug :app:assembleStandardDebug
+          -Pandroid.injected.testOnly=false
+      - name: Prepare download
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/standard/debug/app-standard-debug.apk dist/bosectl-standard-debug.apk
+          cd dist
+          sha256sum bosectl-standard-debug.apk > SHA256SUMS.txt
+      - name: Upload APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bosectl-standard-debug-${{ github.run_number }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-reports-${{ github.run_number }}
+          path: |
+            app/build/reports/
+            bmap/build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
