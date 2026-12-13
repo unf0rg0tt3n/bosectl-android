@@ -1,6 +1,7 @@
 package eu.depau.bosectl.data
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -489,7 +490,7 @@ object DeviceRepository {
         // ponytail: adapter-wide A2DP state, not per-device — there is one saved
         // device in practice. Go per-device via getProfileProxy if that changes.
         return adapter.getProfileConnectionState(BluetoothProfile.A2DP) ==
-                BluetoothProfile.STATE_CONNECTED
+                BluetoothAdapter.STATE_CONNECTED
     }
 
     @SuppressLint("MissingPermission")
@@ -506,7 +507,7 @@ object DeviceRepository {
             device.javaClass.getMethod("isConnected").invoke(device) as Boolean
         }.getOrElse {
             adapter.getProfileConnectionState(BluetoothProfile.A2DP) ==
-                    BluetoothProfile.STATE_CONNECTED
+                    BluetoothAdapter.STATE_CONNECTED
         }
     }
 
