@@ -36,8 +36,16 @@ data class BmapPacket(val fblock: Int, val func: Int, val op: Int, val payload: 
         "[%d.%d] op=%d: %s".format(fblock, func, op, payload.joinToString("") { "%02x".format(it) })
 }
 
-fun bmapPacket(fblock: Int, func: Int, op: Int, payload: ByteArray = ByteArray(0)): ByteArray =
-    byteArrayOf(fblock.toByte(), func.toByte(), (op and 0x0F).toByte(), payload.size.toByte()) + payload
+/** The BMAP length field is a single byte. */
+const val MAX_PAYLOAD_BYTES = 255
+
+fun bmapPacket(fblock: Int, func: Int, op: Int, payload: ByteArray = ByteArray(0)): ByteArray {
+    require(payload.size <= MAX_PAYLOAD_BYTES) {
+        "BMAP payload is ${payload.size} bytes; the protocol allows at most $MAX_PAYLOAD_BYTES"
+    }
+    return byteArrayOf(fblock.toByte(), func.toByte(), (op and 0x0F).toByte(), payload.size.toByte()) +
+        payload
+}
 
 fun parsePacket(data: ByteArray, offset: Int = 0): BmapPacket? {
     if (data.size - offset < 4) return null
@@ -87,7 +95,11 @@ fun parseAllPackets(data: ByteArray): List<BmapPacket> {
 fun encodeModeName(name: String): ByteArray {
     val buf = ByteArray(32)
     val bytes = name.encodeToByteArray()
-    val end = minOf(bytes.size, 31)
+    var end = minOf(bytes.size, 31)
+    // Never cut inside a multi-byte UTF-8 sequence: back off continuation bytes.
+    if (end < bytes.size) {
+        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+    }
     bytes.copyInto(buf, 0, 0, end)
     return buf
 }

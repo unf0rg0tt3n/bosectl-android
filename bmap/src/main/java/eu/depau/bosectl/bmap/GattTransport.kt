@@ -13,6 +13,7 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -42,6 +43,11 @@ private const val WRITE_TIMEOUT_MS = 5_000L
 private const val FIRST_RESPONSE_TIMEOUT_MS = 3000L
 private const val DRAIN_SILENCE_MS = 500L
 
+private fun debugLog(message: () -> String) {
+    // Frames can carry device names and addresses: opt in via setprop log.tag.
+    if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, message())
+}
+
 /**
  * BMAP over BLE/GATT. Interchangeable with [RfcommTransport]; the difference is
  * the transport, not the protocol.
@@ -70,8 +76,10 @@ class GattTransport private constructor(
 ) : BmapTransport {
 
     private val requestMutex = Mutex()
-    private val inbox = Channel<BmapPacket>(Channel.UNLIMITED)
-    private val writeAcks = Channel<Int>(Channel.UNLIMITED)
+    // Bounded: a device flooding notifications drops the oldest frames instead
+    // of exhausting memory. One write is in flight at a time, so acks need few.
+    private val inbox = Channel<BmapPacket>(INBOX_CAPACITY, BufferOverflow.DROP_OLDEST)
+    private val writeAcks = Channel<Int>(4, BufferOverflow.DROP_OLDEST)
 
     @Volatile
     private var requestPending = false
@@ -103,11 +111,12 @@ class GattTransport private constructor(
         val message = reassembler.accept(frame) ?: return
         val packets = parseAllPackets(message)
         if (packets.isEmpty()) {
-            Log.w(TAG, "Unparsable message: ${message.joinToString("") { "%02x".format(it) }}")
+            Log.w(TAG, "Unparsable message of ${message.size} bytes")
+            debugLog { "Unparsable: ${message.joinToString("") { "%02x".format(it) }}" }
             return
         }
         for (packet in packets) {
-            Log.d(TAG, "RX $packet")
+            debugLog { "RX $packet" }
             if (requestPending) inbox.trySend(packet)
             else _unsolicited.tryEmit(packet)
         }
@@ -123,12 +132,16 @@ class GattTransport private constructor(
 
     private suspend fun send(packet: ByteArray) {
         if (!isConnected) throw BmapConnectionException("LE link is down")
-        Log.d(TAG, "TX ${packet.joinToString("") { "%02x".format(it) }}")
+        debugLog { "TX ${packet.joinToString("") { "%02x".format(it) }}" }
         for (frame in segmentForBle(packet, mtu)) {
+            while (writeAcks.tryReceive().isSuccess) Unit  // no stale ack may count
             writeFrame(frame)
             val status = try {
                 withTimeout(WRITE_TIMEOUT_MS) { writeAcks.receive() }
             } catch (e: TimeoutCancellationException) {
+                // A late ack would be taken for the next write's: the link state
+                // is unknown, so retire it rather than reuse it.
+                close()
                 throw BmapTimeoutException("GATT write not acknowledged in ${WRITE_TIMEOUT_MS}ms")
             } catch (e: CancellationException) {
                 throw e
@@ -137,6 +150,7 @@ class GattTransport private constructor(
                 throw BmapConnectionException("GATT write failed", e)
             }
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                close()
                 throw BmapConnectionException("GATT write status $status")
             }
         }
@@ -174,7 +188,7 @@ class GattTransport private constructor(
             val remaining = (deadline - System.nanoTime()) / 1_000_000
             val packet = receiveOne(remaining.coerceAtLeast(1))
             if (answersRequest(sent, packet)) return packet
-            Log.d(TAG, "Push during request: $packet")
+            debugLog { "Push during request: $packet" }
             _unsolicited.emit(packet)
         }
     }
@@ -196,18 +210,31 @@ class GattTransport private constructor(
             try {
                 drainInbox()
                 send(packet)
-                val packets = mutableListOf(receiveOne(FIRST_RESPONSE_TIMEOUT_MS))
-                while (true) {
-                    val next = withTimeoutOrNull(DRAIN_SILENCE_MS) {
-                        runCatching { inbox.receive() }.getOrNull()
-                    } ?: break
-                    packets.add(next)
-                }
-                packets
+                var calls = 0
+                drainResponses(
+                    firstTimeoutMs = FIRST_RESPONSE_TIMEOUT_MS,
+                    silenceMs = DRAIN_SILENCE_MS,
+                    totalMs = MAX_DRAIN_TOTAL_MS,
+                    maxPackets = MAX_DRAIN_PACKETS,
+                    receive = { timeout -> receiveForDrain(timeout, first = calls++ == 0) },
+                )
             } finally {
                 requestPending = false
             }
         }
+
+    /**
+     * Null on silence. A closed link fails the request only before the first
+     * reply; afterwards it simply ends the drain, as before.
+     */
+    private suspend fun receiveForDrain(timeoutMs: Long, first: Boolean): BmapPacket? {
+        val result = withTimeoutOrNull(timeoutMs) { inbox.receiveCatching() } ?: return null
+        if (result.isClosed) {
+            if (first) throw BmapConnectionException("Link closed while waiting for response")
+            return null
+        }
+        return result.getOrNull()
+    }
 
     private fun drainInbox() {
         while (inbox.tryReceive().isSuccess) Unit
@@ -215,6 +242,8 @@ class GattTransport private constructor(
 
     override fun close() {
         isConnected = false
+        inbox.close()
+        writeAcks.close()
         // Drop the link before releasing it: an LE connection left open occupies
         // a slot on the earbuds, which have few of them.
         runCatching { gatt.disconnect() }
@@ -305,12 +334,14 @@ class GattTransport private constructor(
                 if (round > 0) delay(CONNECT_RETRY_DELAY_MS)
                 try {
                     return connectOnce(context, device)
+                } catch (e: CancellationException) {
+                    throw e  // the caller gave up; never retry past cancellation
                 } catch (e: Throwable) {
-                    Log.w(TAG, "LE connect attempt ${round + 1} failed: ${e.message}")
+                    Log.w(TAG, "LE connect attempt ${round + 1} failed: ${e.javaClass.simpleName}")
                     lastError = e
                 }
             }
-            throw lastError ?: BmapConnectionException("LE connect to ${device.address} failed")
+            throw lastError ?: BmapConnectionException("LE connect to ${redactMac(device.address)} failed")
         }
 
         private suspend fun connectOnce(
@@ -324,7 +355,7 @@ class GattTransport private constructor(
 
             try {
                 if (withTimeoutOrNull(CONNECT_TIMEOUT_MS) { session.connected.await() } != true) {
-                    throw BmapConnectionException("LE connect to ${device.address} failed")
+                    throw BmapConnectionException("LE connect to ${redactMac(device.address)} failed")
                 }
                 gatt.requestMtu(PREFERRED_MTU)
                 // A refused MTU exchange is not fatal: 23 still works, just with
@@ -358,10 +389,13 @@ class GattTransport private constructor(
                     }
                 }
 
-                Log.i(TAG, "Connected to ${device.address} over LE, MTU $mtu, " +
+                Log.i(TAG, "Connected to ${redactMac(device.address)} over LE, MTU $mtu, " +
                     "characteristic ${characteristic.uuid}")
                 return GattTransport(gatt, characteristic, mtu).also { it.attach(session) }
             } catch (e: Throwable) {
+                // Disconnect first: a half-open LE link occupies one of the
+                // earbuds' few connection slots.
+                runCatching { gatt.disconnect() }
                 gatt.close()
                 throw e
             }

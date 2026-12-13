@@ -183,11 +183,12 @@ class BmapConnection(private val transport: BmapTransport) : AutoCloseable {
             modeIdx = slot, name = name, promptId = promptId, cncLevel = cncLevel,
             spatial = spatial, windBlock = false, ancToggle = ancToggle,
         )
-        // The device replies with multiple frames; a STATUS echo means success.
+        // The device replies with multiple frames; a STATUS echo of ModeConfig
+        // means success. Pushes for other addresses (e.g. [31.3]) do not count.
         val responses =
             transport.requestDrain(bmapPacket(31, 6, Op.SETGET, payload))
         responses.forEach { checkError(it) }
-        if (responses.none { it.op == Op.STATUS })
+        if (responses.none { it.op == Op.STATUS && it.matches(31 to 6) })
             throw BmapDeviceException("Mode config write failed", -1)
     }
 
@@ -238,7 +239,13 @@ class BmapConnection(private val transport: BmapTransport) : AutoCloseable {
 
     /** May be auth-gated (NOTES.md is contradictory) — surface BmapAuthException to UI. */
     suspend fun setName(name: String) {
-        setGet(Addr.PRODUCT_NAME, name.encodeToByteArray())
+        val bytes = name.encodeToByteArray()
+        // Only the frame's length byte is known as a limit; the firmware's own
+        // maximum is undocumented, so reject rather than silently truncate.
+        require(bytes.size <= MAX_PAYLOAD_BYTES) {
+            "Name is ${bytes.size} UTF-8 bytes; at most $MAX_PAYLOAD_BYTES allowed"
+        }
+        setGet(Addr.PRODUCT_NAME, bytes)
     }
 
     suspend fun setPairingMode(enabled: Boolean) {
