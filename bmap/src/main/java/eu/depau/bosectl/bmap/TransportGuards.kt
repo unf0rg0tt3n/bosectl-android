@@ -233,6 +233,8 @@ internal suspend fun awaitMatchingResponse(
         }
     } catch (e: TimeoutCancellationException) {
         throw BmapTimeoutException("No response within ${timeoutMs}ms")
+    } catch (e: BmapTimeoutException) {
+        throw BmapTimeoutException("No response within ${timeoutMs}ms")
     } catch (e: CancellationException) {
         throw e
     }
