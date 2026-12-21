@@ -127,7 +127,9 @@ layout bugs were only visible that way.
 ## Protocol probe
 
 The `probe` flavor adds a broadcast receiver that runs GET sweeps and logs them.
-It is excluded from standard debug and from all release builds.
+It is excluded from standard debug and from all release builds. The receiver
+requires `android.permission.DUMP`, so only `adb shell` (not other apps) can
+trigger it, and only one probe runs at a time.
 
 ```bash
 adb shell am broadcast -a eu.depau.bosectl.PROBE -p eu.depau.bosectl
