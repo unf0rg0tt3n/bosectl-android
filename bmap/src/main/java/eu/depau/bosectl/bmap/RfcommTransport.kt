@@ -7,12 +7,10 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -20,9 +18,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.UUID
 
@@ -54,7 +49,7 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
 
     companion object {
         suspend fun connect(device: BluetoothDevice): RfcommTransport =
-            withContext(Dispatchers.IO) {
+            withIoHandoff(Dispatchers.IO) {
                 // BMAP lives on RFCOMM channel 2 (same as bosectl). Do NOT use
                 // SDP lookup by the BMAP UUID: it connects "successfully" to the
                 // ff55 status-beacon channel, which silently ignores BMAP.
@@ -89,7 +84,7 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
                                 ) { created.connect() }
                             }
                             Log.i(TAG, "Connected to ${redactMac(device.address)} via $label")
-                            return@withContext RfcommTransport(created)
+                            return@withIoHandoff RfcommTransport(created)
                         } catch (e: CancellationException) {
                             runCatching { socket?.close() }
                             throw e
@@ -110,12 +105,15 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requestMutex = Mutex()
-    // Bounded: a device flooding frames drops the oldest instead of exhausting memory.
-    private val inbox = Channel<BmapPacket>(INBOX_CAPACITY, BufferOverflow.DROP_OLDEST)
+    // Bounded: a device flooding frames fails closed instead of dropping frames.
+    private val inbox = BoundedInbox(INBOX_CAPACITY, onOverflow = ::close)
     @Volatile
     private var requestPending = false
 
-    private val _unsolicited = MutableSharedFlow<BmapPacket>(extraBufferCapacity = 16)
+    private val _unsolicited = MutableSharedFlow<BmapPacket>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     override val unsolicited: SharedFlow<BmapPacket> = _unsolicited
 
     @Volatile
@@ -134,8 +132,8 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
                     val packet = parsePacket(pending) ?: break
                     pending = pending.copyOfRange(4 + packet.payload.size, pending.size)
                     debugLog { "RX $packet" }
-                    if (requestPending) inbox.trySend(packet)
-                    else _unsolicited.emit(packet)
+                    if (requestPending) inbox.offer(packet)
+                    else _unsolicited.tryEmit(packet)
                 }
             }
         } catch (e: IOException) {
@@ -166,37 +164,21 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
         delay(POST_SEND_DELAY_MS)
     }
 
-    private suspend fun receiveOne(timeoutMs: Long): BmapPacket =
-        try {
-            withTimeout(timeoutMs) { inbox.receive() }
-        } catch (e: TimeoutCancellationException) {
-            throw BmapTimeoutException("No response within ${timeoutMs}ms")
-        } catch (e: CancellationException) {
-            throw e  // caller cancelled — never masquerade as an I/O error
-        } catch (e: Exception) {
-            throw BmapConnectionException("Connection closed while waiting for response", e)
-        }
-
     /**
      * Wait for the frame that actually answers [sent], forwarding pushes that
      * arrive in the meantime to [unsolicited] instead of mistaking one for the
      * reply (see [answersRequest]). The whole wait shares one timeout.
      */
-    private suspend fun awaitResponse(sent: ByteArray): BmapPacket {
-        val deadline = System.nanoTime() + FIRST_RESPONSE_TIMEOUT_MS * 1_000_000
-        while (true) {
-            val remaining = (deadline - System.nanoTime()) / 1_000_000
-            val packet = receiveOne(remaining.coerceAtLeast(1))
-            if (answersRequest(sent, packet)) return packet
+    private suspend fun awaitResponse(sent: ByteArray): BmapPacket =
+        awaitMatchingResponse(sent, FIRST_RESPONSE_TIMEOUT_MS, inbox::receive) { packet ->
             debugLog { "Push during request: $packet" }
-            _unsolicited.emit(packet)
+            _unsolicited.tryEmit(packet)
         }
-    }
 
     override suspend fun request(packet: ByteArray): BmapPacket = requestMutex.withLock {
         requestPending = true
         try {
-            drainInbox()
+            inbox.drainPending()
             send(packet)
             awaitResponse(packet)
         } finally {
@@ -211,37 +193,21 @@ class RfcommTransport private constructor(private val socket: BluetoothSocket) :
         requestMutex.withLock {
             requestPending = true
             try {
-                drainInbox()
+                inbox.drainPending()
                 send(packet)
                 var calls = 0
-                drainResponses(
+                drainResponsesOrRetire(
                     firstTimeoutMs = FIRST_RESPONSE_TIMEOUT_MS,
                     silenceMs = DRAIN_SILENCE_MS,
                     totalMs = MAX_DRAIN_TOTAL_MS,
                     maxPackets = MAX_DRAIN_PACKETS,
-                    receive = { timeout -> receiveForDrain(timeout, first = calls++ == 0) },
+                    retire = ::close,
+                    receive = { timeout -> inbox.receiveForDrain(timeout, first = calls++ == 0) },
                 )
             } finally {
                 requestPending = false
             }
         }
-
-    /**
-     * Null on silence. A closed link fails the request only before the first
-     * reply; afterwards it simply ends the drain, as before.
-     */
-    private suspend fun receiveForDrain(timeoutMs: Long, first: Boolean): BmapPacket? {
-        val result = withTimeoutOrNull(timeoutMs) { inbox.receiveCatching() } ?: return null
-        if (result.isClosed) {
-            if (first) throw BmapConnectionException("Connection closed while waiting for response")
-            return null
-        }
-        return result.getOrNull()
-    }
-
-    private fun drainInbox() {
-        while (inbox.tryReceive().isSuccess) Unit
-    }
 
     override fun close() {
         isConnected = false
