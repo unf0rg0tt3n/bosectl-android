@@ -449,6 +449,7 @@ class TransportGuardsTest {
             val job = launch(callerDispatcher, start = CoroutineStart.LAZY) {
                 try {
                     withIoHandoff(Dispatchers.Default) {
+                        delay(50)
                         resource.also { blockFinished.set(true) }
                     }
                 } catch (t: Throwable) {
